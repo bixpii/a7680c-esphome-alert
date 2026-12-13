@@ -1,0 +1,479 @@
+esphome:
+  name: a7680c-alert
+  friendly_name: A7680C Alert
+  on_boot:
+    priority: -100
+    then:
+      - lambda: 'id(call_state).publish_state("Chờ");'
+      - script.execute: init_sms_mode
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+
+globals:
+  - id: ring_only
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: emergency_mode
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: emergency_answered
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: call_active
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: awaiting_sms_body
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: sms_sender
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: emg_list
+    type: std::vector<std::string>
+    restore_value: no
+  - id: emg_idx
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+api:
+  services:
+    - service: send_at
+      variables:
+        cmd: string
+      then:
+        - uart.write:
+            id: sim_uart
+            data: !lambda |-
+              std::string s = cmd + "\r\n";
+              return std::vector<uint8_t>(s.begin(), s.end());
+    - service: call_number
+      variables:
+        phone: string
+      then:
+        - script.execute:
+            id: start_call
+            phone: !lambda 'return phone;'
+            ring_only_mode: false
+    - service: emergency_call
+      variables:
+        phones: string
+      then:
+        - script.execute:
+            id: run_emergency_call
+            phones_csv: !lambda 'return phones;'
+    - service: hangup
+      then:
+        - script.execute: stop_all_calls
+    - service: play_wav
+      variables:
+        filename: string
+      then:
+        - uart.write: "AT+CDTAM=1\r\n"
+        - delay: 200ms
+        - uart.write:
+            id: sim_uart
+            data: !lambda |-
+              std::string s = "AT+CCMXPLAY=\"C:/" + filename + "\",1,0\r\n";
+              return std::vector<uint8_t>(s.begin(), s.end());
+    - service: send_sms
+      variables:
+        phone: string
+        message: string
+      then:
+        - script.execute:
+            id: send_sms_msg
+            phone: !lambda 'return phone;'
+            message: !lambda 'return message;'
+
+mqtt:
+  broker: !secret mqtt_broker
+  port: 8883
+  username: !secret mqtt_user
+  password: !secret mqtt_pass
+  certificate_authority: !secret mqtt_ca
+  topic_prefix: a7680c-alert
+  discovery: true
+  on_message:
+    - topic: a7680c-alert/cmd/call
+      then:
+        - script.execute:
+            id: start_call
+            phone: !lambda 'return x;'
+            ring_only_mode: false
+    - topic: a7680c-alert/cmd/emergency
+      then:
+        - script.execute:
+            id: run_emergency_call
+            phones_csv: !lambda 'return x;'
+    - topic: a7680c-alert/cmd/hangup
+      then:
+        - script.execute: stop_all_calls
+  on_json_message:
+    - topic: a7680c-alert/cmd/sms
+      then:
+        - script.execute:
+            id: send_sms_msg
+            phone: !lambda 'return x["phone"] | "";'
+            message: !lambda 'return x["message"] | "";'
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "A7680C-Alert Fallback"
+
+captive_portal:
+
+switch:
+  - platform: gpio
+    id: modem_power
+    internal: true
+    pin:
+      number: GPIO15
+      inverted: true
+    restore_mode: ALWAYS_ON
+  - platform: gpio
+    id: modem_dtr
+    internal: true
+    pin: GPIO4
+    restore_mode: ALWAYS_OFF
+
+text:
+  - platform: template
+    id: emergency_phone_1
+    name: "Số khẩn cấp 1"
+    optimistic: true
+    mode: text
+    restore_value: true
+    initial_value: "0393656939"
+  - platform: template
+    id: emergency_phone_2
+    name: "Số khẩn cấp 2"
+    optimistic: true
+    mode: text
+    restore_value: true
+    initial_value: ""
+  - platform: template
+    id: emergency_phone_3
+    name: "Số khẩn cấp 3"
+    optimistic: true
+    mode: text
+    restore_value: true
+    initial_value: ""
+
+text_sensor:
+  - platform: template
+    id: call_state
+    name: "Trạng thái"
+    icon: "mdi:phone"
+    update_interval: never
+  - platform: template
+    id: signal_bars_text
+    name: "Sóng"
+    icon: "mdi:signal-cellular-3"
+    update_interval: never
+  - platform: template
+    id: sim_status
+    name: "SIM Status"
+    icon: "mdi:sim"
+    update_interval: never
+  - platform: template
+    id: last_sms
+    name: "Last SMS"
+    icon: "mdi:message-text"
+    update_interval: never
+
+interval:
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            lambda: 'return !id(call_active) && !id(emergency_mode);'
+          then:
+            - uart.write: "AT+CSQ\r\n"
+            - delay: 300ms
+            - uart.write: "AT+CPIN?\r\n"
+
+script:
+  - id: init_sms_mode
+    mode: restart
+    then:
+      - delay: 3s
+      - uart.write: "AT+CMGF=1\r\n"
+      - delay: 300ms
+      - uart.write: "AT+CNMI=2,2,0,0,0\r\n"
+      - delay: 300ms
+      - uart.write: "AT+CSQ\r\n"
+      - delay: 300ms
+      - uart.write: "AT+CPIN?\r\n"
+  - id: play_alert_wav
+    mode: single
+    then:
+      - delay: 200ms
+      - uart.write: "AT+CDTAM=1\r\n"
+      - delay: 200ms
+      - uart.write: "AT+CCMXPLAY=\"C:/alert.wav\",1,1\r\n"
+  - id: hangup_after_audio
+    mode: single
+    then:
+      - delay: 300ms
+      - uart.write: "ATH\r\n"
+  - id: stop_all_calls
+    mode: restart
+    then:
+      - script.stop: run_emergency_call
+      - script.stop: auto_hangup_ring
+      - script.stop: auto_hangup_voice
+      - lambda: |-
+          id(emergency_mode) = false;
+          id(emergency_answered) = false;
+          id(ring_only) = false;
+          id(call_active) = false;
+          id(call_state).publish_state("Chờ");
+      - uart.write: "ATH\r\n"
+  - id: auto_hangup_ring
+    mode: restart
+    then:
+      - delay: 18s
+      - uart.write: "ATH\r\n"
+      - lambda: |-
+          id(call_active) = false;
+          if (!id(emergency_mode)) id(call_state).publish_state("Chờ");
+  - id: auto_hangup_voice
+    mode: restart
+    then:
+      - delay: 45s
+      - uart.write: "ATH\r\n"
+      - lambda: |-
+          id(call_active) = false;
+          id(call_state).publish_state("Chờ");
+  - id: start_call
+    mode: queued
+    max_runs: 3
+    parameters:
+      phone: string
+      ring_only_mode: bool
+    then:
+      - wait_until:
+          condition:
+            lambda: 'return !id(call_active);'
+          timeout: 50s
+      - lambda: |-
+          std::string clean;
+          for (char c : phone) {
+            if ((c >= '0' && c <= '9') || c == '+') clean.push_back(c);
+          }
+          if (clean.empty()) return;
+          id(call_active) = true;
+          id(ring_only) = ring_only_mode;
+          id(call_state).publish_state("Đang gọi");
+          std::string cmd = "ATD" + clean + ";\r\n";
+          id(sim_uart).write_array((const uint8_t*)cmd.data(), cmd.size());
+      - if:
+          condition:
+            lambda: 'return id(call_active) && ring_only_mode;'
+          then:
+            - script.execute: auto_hangup_ring
+          else:
+            - if:
+                condition:
+                  lambda: 'return id(call_active);'
+                then:
+                  - script.execute: auto_hangup_voice
+  - id: run_emergency_call
+    mode: single
+    parameters:
+      phones_csv: string
+    then:
+      - lambda: |-
+          id(emg_list).clear();
+          auto add_clean = [&](const std::string& raw) {
+            std::string c;
+            for (char ch : raw) {
+              if ((ch >= '0' && ch <= '9') || ch == '+') c.push_back(ch);
+            }
+            if (c.size() >= 3) id(emg_list).push_back(c);
+          };
+          std::string cur;
+          for (char ch : phones_csv) {
+            if (ch == ',' || ch == ';' || ch == ' ') {
+              add_clean(cur);
+              cur.clear();
+            } else {
+              cur.push_back(ch);
+            }
+          }
+          add_clean(cur);
+          if (id(emg_list).empty()) {
+            add_clean(id(emergency_phone_1).state);
+            add_clean(id(emergency_phone_2).state);
+            add_clean(id(emergency_phone_3).state);
+          }
+          id(emg_idx) = 0;
+          id(emergency_answered) = false;
+          id(emergency_mode) = !id(emg_list).empty();
+      - while:
+          condition:
+            lambda: 'return id(emergency_mode) && !id(emergency_answered) && id(emg_idx) < (int)(id(emg_list).size() * 3);'
+          then:
+            - wait_until:
+                condition:
+                  lambda: 'return !id(call_active);'
+                timeout: 25s
+            - if:
+                condition:
+                  lambda: 'return id(emergency_mode) && !id(emergency_answered);'
+                then:
+                  - lambda: |-
+                      int idx = id(emg_idx) % (int)id(emg_list).size();
+                      std::string target = id(emg_list)[idx];
+                      id(emg_idx) += 1;
+                      id(call_active) = true;
+                      id(ring_only) = true;
+                      id(call_state).publish_state("Khẩn cấp: " + target);
+                      std::string cmd = "ATD" + target + ";\r\n";
+                      id(sim_uart).write_array((const uint8_t*)cmd.data(), cmd.size());
+                  - script.execute: auto_hangup_ring
+                  - wait_until:
+                      condition:
+                        lambda: 'return !id(call_active) || id(emergency_answered) || !id(emergency_mode);'
+                      timeout: 22s
+                  - delay: 3s
+      - lambda: |-
+          id(emergency_mode) = false;
+          id(ring_only) = false;
+          if (!id(emergency_answered)) id(call_state).publish_state("Chờ");
+  - id: send_sms_msg
+    mode: queued
+    parameters:
+      phone: string
+      message: string
+    then:
+      - uart.write: "AT+CMGF=1\r\n"
+      - delay: 300ms
+      - uart.write:
+          id: sim_uart
+          data: !lambda |-
+            std::string s = "AT+CMGS=\"" + phone + "\"\r\n";
+            return std::vector<uint8_t>(s.begin(), s.end());
+      - delay: 500ms
+      - uart.write:
+          id: sim_uart
+          data: !lambda |-
+            std::string s = message + "\x1A";
+            return std::vector<uint8_t>(s.begin(), s.end());
+
+uart:
+  id: sim_uart
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+  baud_rate: 115200
+  debug:
+    direction: BOTH
+    dummy_receiver: true
+    after:
+      delimiter: "\n"
+    sequence:
+      - lambda: |-
+          UARTDebug::log_string(direction, bytes);
+          if (direction != UART_DIRECTION_RX) return;
+          std::string s(bytes.begin(), bytes.end());
+          while (!s.empty() && (s.back() == '\r' || s.back() == '\n')) s.pop_back();
+          if (s.empty()) return;
+
+          if (id(awaiting_sms_body)) {
+            id(awaiting_sms_body) = false;
+            id(last_sms).publish_state(id(sms_sender) + ": " + s);
+            return;
+          }
+          if (s.rfind("+CMT:", 0) == 0) {
+            size_t q1 = s.find('"');
+            size_t q2 = (q1 != std::string::npos) ? s.find('"', q1 + 1) : std::string::npos;
+            id(sms_sender) = (q1 != std::string::npos && q2 != std::string::npos)
+                ? s.substr(q1 + 1, q2 - q1 - 1) : "Unknown";
+            id(awaiting_sms_body) = true;
+            return;
+          }
+          if (s.find("*ATREADY: 1") != std::string::npos) {
+            id(init_sms_mode).execute();
+          } else if (s.rfind("+CSQ:", 0) == 0) {
+            int csq = 99, ber = 99;
+            if (sscanf(s.c_str(), "+CSQ: %d,%d", &csq, &ber) >= 1) {
+              if (csq == 99 || csq == 0) {
+                id(signal_bars_text).publish_state("✕");
+              } else {
+                int bars = (csq >= 24) ? 5 : (csq >= 18) ? 4 : (csq >= 13) ? 3 : (csq >= 8) ? 2 : 1;
+                const char* label = (bars == 5) ? "▁▂▄▆█" :
+                                    (bars == 4) ? "▁▂▄▆" :
+                                    (bars == 3) ? "▁▂▄" :
+                                    (bars == 2) ? "▁▂" : "▁";
+                id(signal_bars_text).publish_state(label);
+              }
+            }
+          } else if (s.find("+CPIN: READY") != std::string::npos) {
+            id(sim_status).publish_state("Sẵn sàng");
+          } else if (s.find("+CPIN: SIM PIN") != std::string::npos) {
+            id(sim_status).publish_state("Cần mã PIN");
+          } else if (s.find("SIM not inserted") != std::string::npos || s.find("SIM REMOVED") != std::string::npos) {
+            id(sim_status).publish_state("Không có SIM");
+            id(signal_bars_text).publish_state("✕");
+          } else if (s.find("+CME ERROR") != std::string::npos) {
+            id(sim_status).publish_state("Lỗi SIM");
+          } else if (s.find("+CLCC: 1,0,3") != std::string::npos) {
+            if (!id(emergency_mode)) id(call_state).publish_state("Đang đổ chuông");
+          } else if (s.find("VOICE CALL: BEGIN") != std::string::npos) {
+            if (id(ring_only) || id(emergency_mode)) {
+              id(emergency_answered) = true;
+              id(emergency_mode) = false;
+              id(auto_hangup_ring).stop();
+              std::string h = "ATH\r\n";
+              id(sim_uart).write_array((const uint8_t*)h.data(), h.size());
+              id(call_active) = false;
+              id(call_state).publish_state("Đã nghe (đã cúp)");
+            } else {
+              id(call_state).publish_state("Đang kết nối");
+              id(play_alert_wav).execute();
+            }
+          } else if (s.find("+AUDIOSTATE: audio play stop") != std::string::npos) {
+            id(call_state).publish_state("Đang cúp máy");
+            id(hangup_after_audio).execute();
+          } else if (s.find("+AUDIOSTATE: audio play") != std::string::npos) {
+            id(call_state).publish_state("Đang phát cảnh báo");
+          } else if (s.find("VOICE CALL: END") != std::string::npos || s.find("NO CARRIER") != std::string::npos || s.find("BUSY") != std::string::npos || s.find("NO ANSWER") != std::string::npos) {
+            id(auto_hangup_ring).stop();
+            id(auto_hangup_voice).stop();
+            id(call_active) = false;
+            if (!id(emergency_mode)) id(call_state).publish_state("Chờ");
+          }
+
+button:
+  - platform: template
+    name: "Gọi đến số 1"
+    icon: "mdi:phone-outgoing"
+    on_press:
+      - script.execute:
+          id: start_call
+          phone: !lambda 'return id(emergency_phone_1).state;'
+          ring_only_mode: false
+  - platform: template
+    name: "Gọi khẩn cấp"
+    icon: "mdi:phone-alert"
+    on_press:
+      - script.execute:
+          id: run_emergency_call
+          phones_csv: ""
